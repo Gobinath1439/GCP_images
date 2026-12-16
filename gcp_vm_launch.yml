@@ -1,0 +1,21 @@
+- name: GCP VM Launch
+  ansible.builtin.shell:
+    cmd: |
+      cd /var/crash/
+      script_name="gcp_vm_launch.sh"
+      rpm_download_url="https://gitlab.verizon.com/api/v4/projects/142561/repository/files/$script_name/raw?ref=master"
+      #rpm_download_url="https://gitlab.verizon.com/api/v4/projects/142561/repository/files/$script_name/raw?ref=gcp-prod-acct-fix"
+      curl --request GET --header PRIVATE-TOKEN:a3goNh_2os_uxXDgGgD3 "$rpm_download_url" -o "$script_name"
+      chmod 755 "$script_name"
+      export jenkinsjob_executed_by=nampana
+      export jenkinsjob_email=narsimulu.nampally@one.verizon.com
+      export gcp_image_name=vz-rhel8-xb-2025-11-1-base
+      export Instance_Name=bootimage-h5qv-instance-nampana-rhel8xb-gcp-1
+      export proj_env=Nonprod
+      export vsad=h5qv
+      export ZONE=us-east4-a
+      export Region=us-east4
+      export Machine_Type=n2d-standard-2
+      export size=21
+      bash -x "/var/crash/$script_name"
+      rm -f "/var/crash/$script_name"
