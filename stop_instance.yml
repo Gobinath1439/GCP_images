@@ -1,0 +1,35 @@
+---
+- hosts: all
+  gather_facts: true
+  become: yes
+  become_method: pbrun
+  become_user: root
+     
+  tasks :
+ 
+    - name: GCP VM Stop  
+      shell: |
+        cd /var/crash/
+        # UPDATED: Using the new script name 'gcp_vm_stop_one-v1.sh'
+        script_name="gcp_vm_stop_one-v1.sh"
+        rpm_download_url="https://gitlab.verizon.com/api/v4/projects/142561/repository/files/$script_name/raw?ref=master"
+        #rpm_download_url="https://gitlab.verizon.com/api/v4/projects/142561/repository/files/$script_name/raw?ref=gcp-prod-acct-fix"
+        
+        # 1. Download the script
+        curl --request GET --header PRIVATE-TOKEN:a3goNh_2os_uxXDgGgD3 $rpm_download_url -o $script_name
+        chmod 755 $script_name
+        
+        # 2. Export mandatory environment variables (as required by the shell script)
+        export jenkinsjob_executed_by={{ jenkinsjob_executed_by }}
+        export GCP_Instance_Name={{ GCP_Instance_Name }}
+        export env={{ ENV }}
+        export Zone={{ Zone }}
+        
+        # 3. Execute the script, passing the new OS_VER parameter
+        # This parameter ($1 in the shell script) is used to verify support and create a unique log file.
+        bash -x $script_name {{ OS_VER }}
+        
+        # 4. Clean up the script file
+        rm $script_name
+      register: gcp_vm_stop_one
+    - debug: var=gcp_vm_stop_one.stdout_lines
