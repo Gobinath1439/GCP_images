@@ -1,0 +1,192 @@
+Step 1: Request Initiation (Jenkins & Payload Generator)
+This step acts as the Data Ingestion & Sanitization Engine. It takes raw inputs submitted by an operator and structures them into a strict, machine-readable JSON format.
+
+User Parameters Collection:
+
+What it does: Captures user selections submitted via the Jenkins UI or automated API triggers.
+
+Inputs collected: Target OS distribution (RHEL8XB, RHEL9XU, RHEL10XU), Cloud Account / Project Alias, Machine Shape/Type (e2-medium, VM.Standard.E5.Flex), Region, Replicas, and Delay Termination interval.
+
+Python Payload Sanitization (generateAlfredPayload):
+
+What it does: Runs a specialized Python script (jenkins_payload_gen.py) to clean and format the incoming environment variables before passing them downstream.
+
+Local IP Fallback: Opens a local socket connection to detect the exact private IP of the executing Jenkins agent node. This ensures that downstream security checks pass even if internal firewalls block DNS host lookups.
+
+Gold Image Date Resolution: Checks if the user requested Release: LATEST. If so, it queries Orchestra to find the latest active golden image build date and replaces LATEST with an explicit date tag (e.g., 2026-07-1).
+
+Cloud Feature Normalization: Automatically translates cloud-specific execution flags (such as converting AWS spot-instances to GCP preemptible-instances).
+
+Payload Generation:
+
+What it does: Compiles all sanitized parameters into a clean JSON structure and writes it directly to disk at /tmp/payloadFile.txt.
+
+Why it matters: Ensures EnvInject reads a clean, single-line payload file for subsequent playbooks without variable pollution or formatting corruption.
+
+ Step 2: TestSet Registration (submit-gcp.yml / submit-oci.yml)
+This step acts as the Gateway & Traffic Controller. It translates short user inputs into cloud-understandable credentials, registers the job in the tracking database, and hands execution over to the automation gateway.
+
+Account Resolution (Environment Mapping):
+
+What it does: Users pass short environment names or application IDs (like h5qv or nonprod) from Jenkins. This step translates those short names into explicit, full-length cloud account identifiers.
+
+
+How GCP handles it:
+
+Non-production: Maps h5qv $\rightarrow$ vz-it-np-h5qv-dev-imgtst-0.
+
+Production: Maps h5qv $\rightarrow$ vz-it-pr-h5qv-imgtst-0.
+
+How OCI handles it:
+
+Non-production: Maps to the tenancy alias vznprdbizgeneral.
+
+Production: Maps to the tenancy alias vzprodbizgeneral.
+
+Orchestra Integration (Database Registration):
+
+What it does: Sends an HTTP POST API call to the central Orchestra tracking endpoint ([https://orchestra-test.ebiz.verizon.com/aws/api/scs/testsets/](https://orchestra-test.ebiz.verizon.com/aws/api/scs/testsets/)).
+
+Why it matters: Orchestra creates a master tracking container called a TestSet ID (e.g., TestSet 533) and individual TestCase IDs inside its database. This ensures every build gets a permanent audit trail, timestamp, and real-time tracking dashboard URL.
+
+Template Dispatch (Handoff to AnsiblePlus):
+
+What it does: Calls the corporate OneAnsiblePlus API Gateway (InvokeTemplate) using unique global identifier strings (GUIDs).
+
+Why it matters: Passes the newly generated TestSet ID to the processing playbooks without exposing underlying execution credentials or code logic to the Jenkins UI:
+
+GCP Dispatch GUID: 4A44FA8F-F7CA-478C-880F-AA431E03EF5E (Triggers process_gcp.yml)
+
+OCI Dispatch GUID: C8942B3E-6A55-452B-9CF4-5EEE9124B0AE (Triggers process_oci.yml)
+
+Step 3: Test Case Processing & Naming (process_gcp.yml / process_oci.yml)
+This step acts as the Brain & Inventory Builder. It reads generated test-cases from Orchestra, prepares standardized resource names, and finds the exact Golden OS Disk Images needed for deployment.
+
+Metadata Ingestion:
+
+What it does: Queries the Orchestra API using the TestSet ID generated in Step 2 to pull all assigned testcase records.
+
+Why it matters: Reads all required metadata (OS distribution, user ID, region, application ID) and marks the security zone tag as GCP or OCI to prevent cross-cloud routing errors.
+
+Dynamic Host Pre-Processing (Host Registration & Naming):
+
+What it does: Uses Ansible's internal add_host module to dynamically create a temporary target list in memory.
+
+Standardized Naming Schema: To prevent name collisions when multiple tests run at once, it generates strict, predictable names for every instance:
+
+GCP Format: scs-gcp-test-<os_label>-base-<case_id> (e.g., scs-gcp-test-rhel8xb-base-707).
+
+OCI Format: scs-oci-test-<os_label>-base-<case_id>.
+
+Why it matters: Because OpenTofu stack states match this exact name, OpenTofu can easily locate, poll, and delete the VM later during cleanup without leaving orphan resources behind.
+
+Golden Image Lookup:
+
+What it does: Connects to Orchestra's central image registry to find the latest approved enterprise OS build.
+
+GCP Image Resolution: Resolves full image paths like projects/vz-it-pr-czwv-vzimage-0/global/images/vz-rhel8-xb-2026-07-1-gold.
+
+OCI Image Resolution: Resolves Oracle Cloud Object Identifiers (OCIDs), such as ocid1.image.oc1.iad.aaaaaaaa....
+
+Why it matters: Guarantees that every VM created during testing boots off a pre-hardened, security-compliant corporate Golden Disk Image.
+
+ Step 4: Infrastructure Provisioning (create Action)
+This step acts as the Cloud Execution & Provisioning Engine. It builds dynamic OpenTofu variables, dispatches the creation request, and monitors construction until the VM fully boots.
+
+Dynamic Parameter Construction (TfDynamicParams):
+
+What it does: Builds a dictionary in memory called cleaned_dynamic_params containing all cloud-native parameters required by OpenTofu.
+
+Network & Crypto Resolution: Resolves target subnets based on region (e.g., shared-np-east-green-subnet-1 for us-east4 or shared-np-west-green-subnet-1 for us-west1). It also injects Customer-Managed KMS Key self-links (kms_key_self_link) to enforce boot volume encryption.
+
+Payload Initialization & API Dispatch (invoke_gcp_plugin.py / invoke_oci_plugin.py):
+
+What it does: Formats a REST API payload containing StackAction: "CreateOrUpdate", repository URLs, template directories, and TfDynamicParams.
+
+Plugin Call: The custom Python module sends an HTTP POST (or PUT for OCI) request to the AnsiblePlus gateway (/cloud/app/tf/gcp/{project_id}/{region}/{stack_name}?vsad={vsad}).
+
+Audit ID Generation: AnsiblePlus acknowledges the request and returns an asynchronous Audit ID (e.g., 54937368), indicating OpenTofu has begun provisioning.
+
+Asynchronous Polling Loop:
+
+What it does: Runs an automated polling loop querying the status endpoint (/v1/ap/play/{audit_id}/results) every 30 seconds for up to 80 retries (40 minutes maximum).
+
+Why it matters: Keeps the pipeline non-blocking and lightweight. Once the status endpoint returns status: "COMPLETED", Ansible saves the execution outputs (including IP maps and disk IDs) into a global fact (gcp_deployment_outputs).
+
+ Step 5: IP Resolution & UI Status Update
+This step acts as the Verification & Status Reporter. It parses the network outputs returned by OpenTofu and reports the live instance IP address back to the Orchestra database and UI.
+
+IPv4 Parsing Engine:
+
+What it does: OpenTofu outputs return as raw stringified JSON or Python dictionary blocks.
+
+How it works: A Jinja regex extraction task uses an IPv4 pattern (10.\d{1,3}.\d{1,3}.\d{1,3}) to search through gcp_deployment_outputs.
+
+Result: It accurately extracts the private internal IP address (e.g., 10.34.128.125 or 10.74.129.211). If parsing fails, it safely defaults to IP_UNAVAILABLE without crashing the playbook.
+
+Orchestra Database Update:
+
+What it does: Invokes the update_testcase role, which sends an HTTP PATCH request to Orchestra API (/aws/api/scs/testcases/{case_id}/).
+
+Payload details: Updates base_instance_id with the extracted private IP and sets detail: "[GCP] GCP Linux VM RHEL8XB ready. IP: 10.34.128.125, State: RUNNING".
+
+UI Dashboard Confirmation:
+
+What it does: The Orchestra web interface (alfred.html?test_name=...) updates in real-time, showing the test status as RUNNING alongside a clickable IP address link for operator verification.
+
+ Step 6: Automated Resource Teardown (terminate Action)
+This step acts as the Resource Teardown & Garbage Collector. It ensures all compute instances, attached boot disks, and network interfaces created during testing are destroyed to prevent cloud waste.
+
+Configurable Delay Pause:
+
+What it does: Reads delayedTermination_t (e.g., 0 minutes for standard automated runs, or 60 minutes for manual debugging).
+
+Behavior: If set to 0, cleanup happens immediately. If set to a positive integer, Ansible pauses execution, leaving the VM running in GCP/OCI so operators can SSH in and inspect test logs.
+
+Teardown Execution (action: terminate):
+
+What it does: Re-invokes gcp_deployment or oci_deployment with action: terminate.
+
+Payload adjustments: Sets StackAction: "Destroy". To avoid API Gateway payload validation errors (HTTP 400), it sets TfDynamicParams: {} while retaining top-level UserId and OwnerId.
+
+HTTP Method: invoke_gcp_plugin.py sends an HTTP DELETE request (or PUT with StackAction: Destroy for OCI) to the exact stack REST URL.
+
+OpenTofu Teardown & Final Status:
+
+What it does: The AnsiblePlus backend executes tofu destroy on the managed stack state, terminating the instance and releasing the subnet IP back to the pool.
+
+Completion Registration: Once the polling loop confirms destruction status as COMPLETED, Ansible calls update_testcase one final time to mark the test as SUCCESS in the Orchestra database.
+
+
+
+
+The 4 Key Components & Their Individual Roles
+Component
+
+Type
+
+Primary Role
+
+submit-gcp.yml
+
+Entry Playbook
+
+The Dispatcher: Receives user parameters from Jenkins, registers the job in Orchestra, and calls the OneAnsiblePlus API to trigger the main execution engine.
+
+process_gcp.yml
+
+Brain Playbook
+
+The Orchestrator: Reads testcase data from Orchestra, generates unique hostnames, invokes deployment roles, extracts private IPs, and schedules VM termination.
+
+roles/gcp_deployment/tasks/main.yml
+
+Ansible Role
+
+The Payload Builder: Prepares OpenTofu dynamic parameters (TfDynamicParams), calls the custom Python plugin, and polls status endpoints until provisioning completes.
+
+library/invoke_gcp_plugin.py
+
+Custom Python Module
+
+The API Driver: Executes low-level HTTP REST requests (POST for Create, DELETE for Destroy) to communicate with the OneAnsiblePlus Gateway.
